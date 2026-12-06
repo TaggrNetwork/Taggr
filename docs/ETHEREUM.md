@@ -88,9 +88,9 @@ Goal: L1-locked TAGGR counts as taggr voting power, and once (and if) the Taggr 
 
 Motivation: stake is the basis of both taggr voting power and handover weight, so it must stay locked while it counts and leave only after a known delay.
 
--   `stake(amount, withdrawalDelay)` pulls tokens with `transferFrom`; reverts while unlocking; reactivates inactive stake. The first stake sets the staker's withdrawal delay (7–90 days); later stakes must pass a delay at least as long and raise it if longer. The delay never decreases while staked, because the canister's sync-failure fallback relies on it.
+-   `stake(amount, withdrawalDelay)` pulls tokens with `transferFrom`; reverts while unlocking or once released; reactivates inactive stake. The first stake sets the staker's withdrawal delay (7–90 days); later stakes must pass a delay at least as long and raise it if longer. The delay never decreases while staked, because the canister's sync-failure fallback relies on it.
 -   `startUnlock()` starts the withdrawal delay for the whole balance; from then on the stake is no longer active. `cancelUnlock()` reverts that any time before withdrawal.
--   `withdraw()` returns the tokens once the delay has passed. It never depends on the controller role, so the contract stays a working vault after any handover.
+-   `withdraw()` returns the tokens once the delay has passed. It never depends on the controller role. Once released (see below), it returns them at once from any state, without `startUnlock()`.
 
 Each staker is in exactly one state:
 
@@ -118,14 +118,15 @@ Motivation: lost keys would otherwise count forever; dead stake above 34% of act
 
 Motivation: once the taggr DAO hands the token controller to `TaggrStake`, stakers alone decide its next holder; nominations are concurrent so a junk nomination cannot block a real one.
 
--   `acceptTokenController()` is permissionless and makes the contract call `token.acceptController()`; it completes the phase 1 → 2 handover.
+-   `acceptTokenController()` is permissionless and makes the contract call `token.acceptController()`; it completes the phase 1 → 2 handover and sets `wasController`.
+-   `released()` is `wasController && token.controller() != address(this)`: true once a nominee has accepted the role from the contract. A handover that is only pending does not release, since `TaggrStake` is still controller and a nearly empty contract could then pass any nomination. Once released, `withdraw()` needs no delay, `stake()` reverts and `stakeOf` reports zero, so stakers can move to the successor at once.
 -   `proposeController(nominee)` opens a new nomination (nonzero nominee) and returns its id; the caller must have active stake; it does not back it. Any number can be open.
 -   `back(id)` puts the caller's active stake behind a live nomination, moving it from the caller's previous one; it reverts on a dead nomination or the one already backed. `unback()` withdraws support without unlocking; it reverts without a live backing.
 -   `handOverController(id)` is permissionless: it checks that the nomination is live, that `HANDOVER_DELAY` has passed since it was opened, that `weight > 0` (so a nomination never passes on empty stake, e.g. after everyone unlocked) and that `weight * 100 >= HANDOVER_APPROVAL_PERCENT * totalActive`, bumps the epoch (voiding this and every other open nomination) and calls `token.nominateController(nominee)`. It does not move stake or touch the minter. The handover delay is a minimum public period, not a reaction window after approval: a nomination is visible for at least 30 days, but once that has passed it can gather 66% and be handed over in the same block. The safeguard is the 66% of active stake measured at handover.
 
 ### Views and events
 
--   Views: `stakeOf(address) → (activeAmount, withdrawalDelay)`, `stakeOf(address[]) → (uint256[] activeAmounts, uint256[] withdrawalDelays)`, `totalLocked()`, `totalActive()`, `withdrawalDelayOf(address)`, `unlockStartedAt(address)`, `lastActiveAt(address)`, `backingOf(address)`, `nominations(id)`, `isLive(id)`. `activeAmount` is zero while unlocking or inactive; the taggr sync reads it.
+-   Views: `stakeOf(address) → (activeAmount, withdrawalDelay)`, `stakeOf(address[]) → (uint256[] activeAmounts, uint256[] withdrawalDelays)`, `totalLocked()`, `totalActive()`, `withdrawalDelayOf(address)`, `unlockStartedAt(address)`, `lastActiveAt(address)`, `backingOf(address)`, `nominations(id)`, `isLive(id)`, `wasController()`, `released()`. `activeAmount` is zero while unlocking, inactive or released; the taggr sync reads it.
 -   Events: `Staked`, `UnlockStarted`, `UnlockCancelled`, `Withdrawn`, `MarkedInactive`, `Reactivated`, `ControllerProposed`, `Backed`, `Unbacked`, `ControllerHandedOver`.
 
 ### Accounting
@@ -137,7 +138,7 @@ All operations are O(1). `totalLocked` is all stake not yet withdrawn; `totalAct
 -   `link_eth_address(address, sig)` verifies an EIP-712 signature binding canister/domain, principal, address and nonce (k256 recovery); one address maps to one user; `unlink_eth_address` removes it.
 -   A daily timer reads `stakeOf(linked_addresses)` in 200–400 chunks via EVM RPC (`eth_call` at a finalized block, 2-of-3 provider agreement) and persists `last_l1_sync`, the block, and per-user `l1_locked` and withdrawal delay.
 -   `total_balance = balance + cold_balance + l1_locked`; it counts wherever cold balance does.
--   Sync failure (taggr cannot read L1 through EVM RPC): stake seen active at the last successful sync cannot leave the contract before `last_l1_sync + withdrawal delay`, where `last_l1_sync` is the timestamp of the block read (not the canister's time) and a sync counts as successful only if its block is newer than the last one, so a stale block served repeatedly cannot refresh the countdown. The canister keeps that `l1_locked` until then and counts it as zero afterwards. Unlocks started after the last sync are invisible, so while syncs fail such stake keeps its VP until the delay expires.
+-   Sync failure (taggr cannot read L1 through EVM RPC): stake seen active at the last successful sync cannot leave the contract before `last_l1_sync + withdrawal delay`, where `last_l1_sync` is the timestamp of the block read (not the canister's time) and a sync counts as successful only if its block is newer than the last one, so a stale block served repeatedly cannot refresh the countdown. The canister keeps that `l1_locked` until then and counts it as zero afterwards. Unlocks started after the last sync are invisible, so while syncs fail such stake keeps its VP until the delay expires. This fallback holds only while `TaggrStake` is not released: once the token controller has moved on from it, all of its stake can leave at once, so the canister counts L1 stake as zero as soon as it sees `released()` or the controller change, sync failure or not.
 -   Emergency release votes must count `l1_locked` the same way as the threshold denominator: store only who voted and sum their current `total_balance()` at execution, so L1 stake counts on both sides and unlocked L1 stake stops counting after the next sync.
 
 ## Handover from IC governance to L1 (only if most stake migrates)
@@ -154,7 +155,7 @@ Rules and parameters change only by handing the controller to a new contract `Go
 1. Deploy `GovV2(token, …)`; it must be able to call `token.acceptController()` itself (a permissionless `acceptTokenController()`), since the token accepts only from the nominee. A multisig or EOA works the same way.
 2. `TaggrStake.proposeController(GovV2)`; stakers `back` it; after 30 days and with 66% of active stake, anyone calls `handOverController(id)`.
 3. Anyone calls `GovV2.acceptTokenController()`.
-4. Stakers keep backing until step 2 completes, then `startUnlock()`, wait their withdrawal delay (7–90 days), `withdraw()` and stake in `GovV2`.
+4. Once step 3 completes, `TaggrStake` is released: stakers `withdraw()` at once, with no withdrawal delay, and stake in `GovV2`.
 5. If the canister is still alive, the daily sync switches to `GovV2.stakeOf` (canister upgrade).
 
 `GovV2` starts with almost no stake, so any nomination opened in it right after the handover needs only a tiny stake; its own handover delay must comfortably exceed the stakers' withdrawal delays (up to 90 days) so honest stakers can move over and dilute.
