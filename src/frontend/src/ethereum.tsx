@@ -11,7 +11,7 @@ import {
     token,
     tokenBalance,
 } from "./common";
-import { EthConfig, EthMintRecipe } from "./types";
+import { EthConfig, EthMintRecipe, EthStakeInfo } from "./types";
 
 type Eip1193Provider = {
     request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
@@ -25,8 +25,18 @@ const provider = (): Eip1193Provider | undefined =>
 const WEI_PER_BASE = BigInt("10000000000000000");
 const MINT_SELECTOR = "0xf0d0a6df";
 const USED_SELECTOR = "0x04eb9d7a";
+const APPROVE_SELECTOR = "0x095ea7b3"; // approve(address,uint256)
+const STAKE_SELECTOR = "0x7b0472f0"; // stake(uint256,uint256)
+const START_UNLOCK_SELECTOR = "0x7baf5b84"; // startUnlock()
+const WITHDRAW_SELECTOR = "0x3ccfd60b"; // withdraw()
+const STAKE_OF_SELECTOR = "0x42623360"; // stakeOf(address)
+const UNLOCK_STARTED_AT_SELECTOR = "0x4332c920"; // unlockStartedAt(address)
+const DAY_SECONDS = BigInt(86400);
 
 const word = (value: bigint) => value.toString(16).padStart(64, "0");
+
+const addressWord = (address: string) =>
+    address.toLowerCase().replace(/^0x/, "").padStart(64, "0");
 
 const shortenAddress = (address: string) =>
     `${address.slice(0, 6)}...${address.slice(-4)}`;
@@ -81,6 +91,15 @@ export const Ethereum = () => {
     );
 
     const [user, setUser] = React.useState(window.user);
+    const [stakeInfo, setStakeInfo] = React.useState<EthStakeInfo | null>(null);
+    const [l1Stake, setL1Stake] = React.useState<{
+        active: bigint;
+        delay: bigint;
+        unlockStartedAt: bigint;
+    } | null>(null);
+    const [stakeAmount, setStakeAmount] = React.useState("");
+    const [delayDays, setDelayDays] = React.useState("30");
+    const [l1Refresh, setL1Refresh] = React.useState(0);
 
     React.useEffect(() => {
         (async () => {
@@ -90,6 +109,9 @@ export const Ethereum = () => {
                 const loaded =
                     await window.api.query<EthMintRecipe[]>("eth_recipes");
                 setRecipes(loaded || []);
+                setStakeInfo(
+                    await window.api.query<EthStakeInfo>("eth_stake_info"),
+                );
             }
         })();
     }, []);
@@ -157,6 +179,34 @@ export const Ethereum = () => {
             cancelled = true;
         };
     }, [recipes, account, chainId, config]);
+
+    // The connected wallet's stake, read from the stake contract.
+    React.useEffect(() => {
+        const wallet = provider();
+        if (!wallet || !account || !config || chainId !== config.chain_id) {
+            return;
+        }
+        const call = (selector: string) =>
+            wallet.request({
+                method: "eth_call",
+                params: [
+                    {
+                        to: config.stake_address,
+                        data: selector + addressWord(account),
+                    },
+                    "latest",
+                ],
+            }) as Promise<string>;
+        Promise.all([call(STAKE_OF_SELECTOR), call(UNLOCK_STARTED_AT_SELECTOR)])
+            .then(([stakeOf, unlockStartedAt]) =>
+                setL1Stake({
+                    active: BigInt("0x" + stakeOf.slice(2, 66)),
+                    delay: BigInt("0x" + stakeOf.slice(66, 130)),
+                    unlockStartedAt: BigInt(unlockStartedAt),
+                }),
+            )
+            .catch(() => setL1Stake(null));
+    }, [account, chainId, config, l1Refresh]);
 
     const connect = async () => {
         const wallet = provider();
@@ -295,6 +345,123 @@ export const Ethereum = () => {
                 return;
             }
             showPopUp("error", "The L1 transaction is still pending");
+        } catch (error) {
+            showPopUp("error", (error as Error).message);
+        }
+    };
+
+    /** Sends an L1 transaction, waits for its receipt and rereads the stake. */
+    const sendTx = async (to: string, data: string) => {
+        const wallet = provider();
+        if (!wallet || !account) return;
+        try {
+            const hash = (await wallet.request({
+                method: "eth_sendTransaction",
+                params: [{ from: account, to, data, value: "0x0" }],
+            })) as string;
+            for (let attempt = 0; attempt < 60; attempt++) {
+                await sleep(2000);
+                const receipt = (await wallet.request({
+                    method: "eth_getTransactionReceipt",
+                    params: [hash],
+                })) as { status?: string } | null;
+                if (!receipt) continue;
+                if (receipt.status !== "0x1") {
+                    showPopUp("error", "The L1 transaction reverted");
+                }
+                setL1Refresh((previous) => previous + 1);
+                return;
+            }
+            showPopUp("error", "The L1 transaction is still pending");
+        } catch (error) {
+            showPopUp("error", (error as Error).message);
+        }
+    };
+
+    const stakeWei = (): bigint | null => {
+        const parsed = parseAmount(stakeAmount);
+        return parsed ? BigInt(parsed) * WEI_PER_BASE : null;
+    };
+
+    const approve = async () => {
+        const wei = stakeWei();
+        if (!config || !wei) return showPopUp("error", "Invalid amount");
+        await sendTx(
+            config.token_address,
+            APPROVE_SELECTOR + addressWord(config.stake_address) + word(wei),
+        );
+    };
+
+    const stake = async () => {
+        const wei = stakeWei();
+        if (!config || !wei) return showPopUp("error", "Invalid amount");
+        const days = Number(delayDays);
+        if (!Number.isInteger(days)) {
+            return showPopUp("error", "Invalid withdrawal delay");
+        }
+        await sendTx(
+            config.stake_address,
+            STAKE_SELECTOR + word(wei) + word(BigInt(days) * DAY_SECONDS),
+        );
+    };
+
+    const startUnlock = async () => {
+        if (!config) return;
+        const proceed = await confirmPopUp(
+            "Start unlocking your whole stake? It stops counting as voting power and cannot be staked again until it is withdrawn.",
+            { confirmLabel: "Unlock", cancelLabel: "Cancel" },
+        );
+        if (proceed) await sendTx(config.stake_address, START_UNLOCK_SELECTOR);
+    };
+
+    const withdraw = async () => {
+        if (config) await sendTx(config.stake_address, WITHDRAW_SELECTOR);
+    };
+
+    const linkWallet = async () => {
+        const wallet = provider();
+        if (!wallet || !account || !config || !user) return;
+        try {
+            const signature = (await wallet.request({
+                method: "eth_signTypedData_v4",
+                params: [
+                    account,
+                    JSON.stringify({
+                        types: {
+                            EIP712Domain: [
+                                { name: "name", type: "string" },
+                                { name: "version", type: "string" },
+                                { name: "chainId", type: "uint256" },
+                                { name: "verifyingContract", type: "address" },
+                            ],
+                            LinkEthAddress: [
+                                { name: "principal", type: "string" },
+                                { name: "ethAddress", type: "address" },
+                            ],
+                        },
+                        primaryType: "LinkEthAddress",
+                        domain: {
+                            name: "TAGGR",
+                            version: "1",
+                            chainId: config.chain_id,
+                            verifyingContract: config.token_address,
+                        },
+                        message: {
+                            principal: user.principal,
+                            ethAddress: account,
+                        },
+                    }),
+                ],
+            })) as string;
+            const response = await window.api.call<{ Err?: string }>(
+                "link_eth_address",
+                account,
+                signature,
+            );
+            if (handleError(response)) return;
+            setStakeInfo(
+                await window.api.query<EthStakeInfo>("eth_stake_info"),
+            );
         } catch (error) {
             showPopUp("error", (error as Error).message);
         }
@@ -520,6 +687,110 @@ export const Ethereum = () => {
                             );
                         })}
                     </div>
+                )}
+
+                {user && account && chainId === config.chain_id && (
+                    <>
+                        <h2 className="section_heading">L1 staking</h2>
+                        <p className="bottom_spaced">
+                            The canister reads the active stake of the linked
+                            address once a day and shows it on your profile. It
+                            will count as Taggr voting power in a later release.
+                        </p>
+                        <div className="row_container vcentered bottom_spaced">
+                            <span className="right_half_spaced">
+                                Linked address:
+                            </span>
+                            {stakeInfo?.eth_address && (
+                                <span className="monospace right_half_spaced">
+                                    {shortenAddress(stakeInfo.eth_address)}
+                                </span>
+                            )}
+                            {stakeInfo?.eth_address?.toLowerCase() !==
+                                account.toLowerCase() && (
+                                <ButtonWithLoading
+                                    label="Link this wallet"
+                                    onClick={linkWallet}
+                                />
+                            )}
+                        </div>
+                        <p className="bottom_spaced">
+                            Synced L1 stake:{" "}
+                            {tokenBalance(stakeInfo?.l1_locked || 0)}{" "}
+                            {window.backendCache.config.token_symbol} · last
+                            sync:{" "}
+                            {stakeInfo?.last_sync_timestamp
+                                ? new Date(
+                                      stakeInfo.last_sync_timestamp * 1000,
+                                  ).toLocaleString()
+                                : "never"}
+                        </p>
+                        {l1Stake && (
+                            <p className="bottom_spaced">
+                                Active stake:{" "}
+                                {tokenBalance(
+                                    Number(l1Stake.active / WEI_PER_BASE),
+                                )}{" "}
+                                {window.backendCache.config.token_symbol}
+                                {l1Stake.unlockStartedAt > BigInt(0) &&
+                                    ` · unlocking, withdrawable from ${new Date(
+                                        Number(
+                                            l1Stake.unlockStartedAt +
+                                                l1Stake.delay,
+                                        ) * 1000,
+                                    ).toLocaleString()}`}
+                            </p>
+                        )}
+                        <div className="vcentered bottom_spaced">
+                            <input
+                                type="number"
+                                min="0"
+                                step="any"
+                                placeholder="Amount"
+                                className="short_input right_half_spaced"
+                                value={stakeAmount}
+                                onChange={(event) =>
+                                    setStakeAmount(event.target.value)
+                                }
+                            />
+                            <span className="right_half_spaced">
+                                Withdrawal delay (days, 7–90):
+                            </span>
+                            <input
+                                type="number"
+                                min="7"
+                                max="90"
+                                step="1"
+                                className="short_input"
+                                value={delayDays}
+                                onChange={(event) =>
+                                    setDelayDays(event.target.value)
+                                }
+                            />
+                        </div>
+                        <div className="row_container vcentered bottom_spaced">
+                            <ButtonWithLoading
+                                label="Approve"
+                                onClick={approve}
+                                classNameArg="max_width_col right_half_spaced"
+                            />
+                            <ButtonWithLoading
+                                label="Stake"
+                                onClick={stake}
+                                classNameArg="active max_width_col right_half_spaced"
+                            />
+                            <ButtonWithLoading
+                                label="Start unlock"
+                                onClick={startUnlock}
+                                classNameArg="max_width_col right_half_spaced"
+                            />
+                            <ButtonWithLoading
+                                label="Withdraw"
+                                onClick={withdraw}
+                                classNameArg="max_width_col"
+                            />
+                        </div>
+                    </>
                 )}
             </div>
         </>

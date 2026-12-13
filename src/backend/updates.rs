@@ -98,7 +98,10 @@ fn post_upgrade() {
 }
 
 #[allow(clippy::all)]
-fn sync_post_upgrade_fixtures() {}
+fn sync_post_upgrade_fixtures() {
+    // The weekly chores of 2026-12-04 never finished, leaving the flag set.
+    mutate(|state| state.timers.weekly_pending = false);
+}
 
 #[allow(clippy::all)]
 async fn async_post_upgrade_fixtures() {}
@@ -350,6 +353,16 @@ fn mint_credits_with_icp() {
             reply(State::mint_credits_with_icp(read(caller), kilo_credits).await)
         })
     });
+}
+
+#[export_name = "canister_update link_eth_address"]
+fn link_eth_address() {
+    let (address, signature): (String, String) = parse(&arg_data_raw());
+    mutate(|state| {
+        reply(
+            raw_caller(state).and_then(|caller| state.link_eth_address(caller, address, signature)),
+        )
+    })
 }
 
 #[export_name = "canister_update bridge_out"]

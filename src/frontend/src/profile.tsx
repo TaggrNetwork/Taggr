@@ -402,6 +402,14 @@ export const UserInfo = ({ profile }: { profile: User }) => {
                         </a>
                     </div>
                 )}
+                {profile.l1_locked > 0 && (
+                    <div className="db_cell">
+                        L1 stake
+                        <code className="xx_large_text">
+                            {tokenBalance(profile.l1_locked)}
+                        </code>
+                    </div>
+                )}
                 {(profile.mode == "Rewards" || profile.rewards < 0) && (
                     <div className="db_cell">
                         Rewards

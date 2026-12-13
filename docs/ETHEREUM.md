@@ -56,33 +56,33 @@ Goal: L1-locked TAGGR counts as Taggr voting power, and once (and if) the Taggr 
 
 ## Decisions
 
-| Topic              | Decision                                                                                                       |
-| ------------------ | -------------------------------------------------------------------------------------------------------------- |
-| Scope              | Staking and controller handover; no params, no topics, no general proposals                                    |
-| Token controller   | `TaggrStake`, via phase 1's reserved signed nomination after a passed Taggr proposal                           |
-| Token minter       | Canister EOA, unchanged                                                                                        |
-| Nominations        | Concurrent; any active staker may open one; each staker backs at most one; the first to pass hands over and voids the rest |
-| Approval threshold | 66% of active stake (not unlocking, not inactive) at handover, and nonzero backing                              |
+| Topic              | Decision                                                                                                                     |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| Scope              | Staking and controller handover; no params, no topics, no general proposals                                                  |
+| Token controller   | `TaggrStake`, via phase 1's reserved signed nomination after a passed Taggr proposal                                         |
+| Token minter       | Canister EOA, unchanged                                                                                                      |
+| Nominations        | Concurrent; any active staker may open one; each staker backs at most one; the first to pass hands over and voids the rest   |
+| Approval threshold | 66% of active stake (not unlocking, not inactive) at handover, and nonzero backing                                           |
 | Inactive stake     | Marked inactive after 270 days (~9 months) without staker action, permissionlessly; leaves the denominator until reactivated |
-| Handover delay     | 30 days minimum from nomination to handover                                                                    |
-| Approval weight    | Live: stake added after a nomination opened counts                                                             |
-| Withdrawal delay   | Chosen per staker on first stake, 7–90 days; increase-only while staked; unlock covers the whole balance       |
-| Cancel unlock      | `cancelUnlock()` until withdrawal                                                                               |
-| Taggr VP           | Only active stake (not unlocking, not inactive) counts as Taggr (IC) voting power, read via `stakeOf`           |
-| Parameter changes  | None; constants in immutable code, changed only by migrating to a new controller                               |
-| L1 reads           | Daily batched `eth_call`s via the EVM RPC canister                                                             |
+| Handover delay     | 30 days minimum from nomination to handover                                                                                  |
+| Approval weight    | Live: stake added after a nomination opened counts                                                                           |
+| Withdrawal delay   | Chosen per staker on first stake, 7–90 days; increase-only while staked; unlock covers the whole balance                     |
+| Cancel unlock      | `cancelUnlock()` until withdrawal                                                                                            |
+| Taggr VP           | Only active stake (not unlocking, not inactive) counts as Taggr (IC) voting power, read via `stakeOf`                        |
+| Parameter changes  | None; constants in immutable code, changed only by migrating to a new controller                                             |
+| L1 reads           | Daily `eth_call`s via the EVM RPC canister, 3 of 4 providers must agree                                                      |
 
 ## Stake contract
 
 `TaggrStake` is immutable; the token address is its only constructor argument and all parameters are constants. Nothing is signed, so it has no EIP-712 domain. It does two things: it holds L1 stake that counts as Taggr voting power, and, once it is the token controller, it lets stakers elect the next controller.
 
-| Constant                    | Value    | Meaning                                                 |
-| --------------------------- | -------- | ------------------------------------------------------- |
-| `MIN_WITHDRAWAL_DELAY`      | 7 days   | Shortest delay from `startUnlock()` to `withdraw()`     |
-| `MAX_WITHDRAWAL_DELAY`      | 90 days  | Longest delay a staker may choose                       |
-| `INACTIVITY_PERIOD`         | 270 days | Inactivity after which stake can be marked inactive     |
-| `HANDOVER_DELAY`            | 30 days  | Minimum nomination age before handover                  |
-| `HANDOVER_APPROVAL_PERCENT` | 66       | Share of active stake a nomination needs                |
+| Constant                    | Value    | Meaning                                             |
+| --------------------------- | -------- | --------------------------------------------------- |
+| `MIN_WITHDRAWAL_DELAY`      | 7 days   | Shortest delay from `startUnlock()` to `withdraw()` |
+| `MAX_WITHDRAWAL_DELAY`      | 90 days  | Longest delay a staker may choose                   |
+| `INACTIVITY_PERIOD`         | 270 days | Inactivity after which stake can be marked inactive |
+| `HANDOVER_DELAY`            | 30 days  | Minimum nomination age before handover              |
+| `HANDOVER_APPROVAL_PERCENT` | 66       | Share of active stake a nomination needs            |
 
 ### Staking
 
@@ -94,16 +94,16 @@ Motivation: stake is the basis of both Taggr voting power and handover weight, s
 
 Each staker is in exactly one state:
 
-| From      | Call                          | To        | Notes                                              |
-| --------- | ----------------------------- | --------- | -------------------------------------------------- |
-| none      | `stake`                       | Active    | Sets the withdrawal delay                          |
-| Active    | `stake`                       | Active    | May raise the delay; adds to live backing          |
-| Active    | `startUnlock`                 | Unlocking | Clears the backing                                 |
-| Active    | `markInactive` (anyone)       | Inactive  | After `INACTIVITY_PERIOD`; clears the backing      |
-| Inactive  | `stake` / `heartbeat`         | Active    | Backing is not restored                            |
-| Inactive  | `startUnlock`                 | Unlocking |                                                    |
-| Unlocking | `cancelUnlock`                | Active    | Counts as activity                                 |
-| Unlocking | `withdraw`                    | none      | After the withdrawal delay                         |
+| From      | Call                    | To        | Notes                                         |
+| --------- | ----------------------- | --------- | --------------------------------------------- |
+| none      | `stake`                 | Active    | Sets the withdrawal delay                     |
+| Active    | `stake`                 | Active    | May raise the delay; adds to live backing     |
+| Active    | `startUnlock`           | Unlocking | Clears the backing                            |
+| Active    | `markInactive` (anyone) | Inactive  | After `INACTIVITY_PERIOD`; clears the backing |
+| Inactive  | `stake` / `heartbeat`   | Active    | Backing is not restored                       |
+| Inactive  | `startUnlock`           | Unlocking |                                               |
+| Unlocking | `cancelUnlock`          | Active    | Counts as activity                            |
+| Unlocking | `withdraw`              | none      | After the withdrawal delay                    |
 
 Any other call reverts: `stake`, `heartbeat`, `back`, `proposeController` and `markInactive` on unlocking stake, `startUnlock` twice, `cancelUnlock` or `withdraw` when not unlocking.
 
@@ -135,18 +135,20 @@ All operations are O(1). `totalLocked` is all stake not yet withdrawn; `totalAct
 
 ## Taggr integration
 
--   `link_eth_address(address, sig)` verifies an EIP-712 signature binding canister/domain, principal, address and nonce (k256 recovery); one address maps to one user; `unlink_eth_address` removes it.
--   A daily timer reads `stakeOf(linked_addresses)` in 200–400 chunks via EVM RPC (`eth_call` at a finalized block, 2-of-3 provider agreement) and persists `last_l1_sync`, the block, and per-user `l1_locked` and withdrawal delay.
+-   `link_eth_address(address, sig)` verifies an EIP-712 signature binding canister/domain, principal and address (k256 recovery); one address maps to one user; linking another address replaces it. The typed data is fixed: domain `TAGGR` / `1` / `eth_chain_id` / the token address, struct `LinkEthAddress(string principal,address ethAddress)`, where `principal` is the caller's principal text. Only that principal can submit the signature, so no nonce is needed. The signature arrives hex-encoded, so the update argument stays a plain string for the hand-rolled frontend ABI. `eth_stake_info` exposes the linked address, the synced stake and the last sync.
+-   A daily timer reads L1 through the EVM RPC canister with the providers it picks for Ethereum mainnet; a result counts only if 3 of 4 providers agree, the same setup as the ckETH minter. It reads `stakeOf(linked_addresses)` in chunks of 200 addresses, each `eth_call` at the `finalized` block. The sync is applied only if every call returns a consistent result. All or nothing keeps one `last_sync_timestamp` valid for every user, so a failed chunk's stale stake cannot have its countdown refreshed by the others; a skipped sync is logged as a warning. The sync runs as part of the daily chores, so their pending flag keeps two runs from overlapping. Its calls go through the canister's shared call helper, so they count as open calls and a pending upgrade waits for them. It persists `last_sync_timestamp` (the canister's time of the sync) and per-user `l1_locked` and withdrawal delay.
 -   `total_balance = balance + cold_balance + l1_locked`; it counts wherever cold balance does.
--   Sync failure (Taggr cannot read L1 through EVM RPC): stake seen active at the last successful sync cannot leave the contract before `last_l1_sync + withdrawal delay`, where `last_l1_sync` is the timestamp of the block read (not the canister's time) and a sync counts as successful only if its block is newer than the last one, so a stale block served repeatedly cannot refresh the countdown. The canister keeps that `l1_locked` until then and counts it as zero afterwards. Unlocks started after the last sync are invisible, so while syncs fail such stake keeps its VP until the delay expires. This fallback holds only while `TaggrStake` is not released: once the token controller has moved on from it, all of its stake can leave at once, so the canister counts L1 stake as zero as soon as it sees `released()` or the controller change, sync failure or not.
--   Emergency release votes must count `l1_locked` the same way as the threshold denominator: store only who voted and sum their current `total_balance()` at execution, so L1 stake counts on both sides and unlocked L1 stake stops counting after the next sync.
+-   Rollout: the first release syncs `l1_locked` and displays it, but does not add it to `total_balance` or to emergency release votes. Counting follows in a later release, once the synced values have been checked against L1.
+-   Sync failure (Taggr cannot read L1): stake seen active at the last successful sync cannot leave the contract before `last_l1_sync + withdrawal delay`, where `last_l1_sync` is the canister's time of the last successful sync. The finalized block lags it by about 15 minutes, so expiry is that much late at most. The canister keeps that `l1_locked` until then and counts it as zero afterwards: `expire_l1_stake` runs after every failed daily sync, so the countdown needs no L1 access and takes effect at most a day late. Unlocks started after the last sync are invisible, so while syncs fail such stake keeps its VP until the delay expires. This fallback holds only while `TaggrStake` is not released: once the token controller has moved on from it, all of its stake can leave at once, so the canister counts L1 stake as zero at the first sync after the release, where `stakeOf` reports zero for everyone. Until that sync, released stake keeps its VP.
+-   An emergency release vote saves the voter's `balance + l1_locked` at vote time, as it saves the IC balance today. Unlike IC tokens, L1 stake cannot be frozen after the vote, so the saved L1 part keeps counting if the voter unstakes afterwards.
+-   Frontend: the `/ethereum` page keeps the bridge and adds an L1 staking section: link the connected wallet, the synced stake, the wallet's active stake and unlock time read through the wallet, and four actions: approve, `stake`, `startUnlock` and `withdraw`. Profiles show `l1_locked`. There is no UI for `cancelUnlock`, `heartbeat`, `markInactive`, `proposeController` or `back`.
+-   Local development: `eth_stake_address` is zero in the `dev` build, so the staking tab is disabled and the sync is skipped; Anvil deploys the stake by hand when needed.
 
 ## Handover from IC governance to L1 (only if most stake migrates)
 
 The canister signs `NominateController(TaggrStake, nominationNonce())` and it is relayed promptly through `nominateControllerWithAuthorization`; anyone calls `acceptTokenController()`. The canister is assumed alive until then.
 
 After that, the elected address of a passed nomination becomes the token controller (root role), not the minter; the token's two-step accept applies, after which it can `setMinter` and nominate successors. `TaggrStake` loses its path automatically once it is no longer controller: `handOverController` reverts at the token with `NotController` and changes nothing. A nominee that never accepts is harmless: `TaggrStake` stays controller and a later handover overwrites the pending nomination.
-
 
 ## Migration to a new governance contract
 

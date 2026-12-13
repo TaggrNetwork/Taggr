@@ -148,6 +148,8 @@ pub struct Config {
     // Address of the deployed TaggrToken contract on Ethereum L1. Empty while
     // the token has not been deployed; bridging is disabled in that case.
     pub eth_token_address: &'static str,
+    // Address of the deployed TaggrStake contract on Ethereum L1.
+    pub eth_stake_address: &'static str,
     pub eth_chain_id: u64,
 }
 
@@ -373,6 +375,7 @@ pub const CONFIG: &Config = &Config {
     eth_token_address: "0x5FbDB2315678afecb367f032d93F642f64180aa3",
     #[cfg(not(feature = "dev"))]
     eth_token_address: "0xDEc2121f501d7CB6f318cC7eA7c4f5fda67Db7D2",
+    eth_stake_address: "0xfA0497D6f79b2c5E0861b65460248e3427862c42",
     #[cfg(feature = "dev")]
     eth_chain_id: 31337,
     #[cfg(not(feature = "dev"))]

@@ -289,6 +289,7 @@ export type User = {
     balance: number;
     cold_balance: number;
     cold_wallet: string;
+    l1_locked: number;
     filters: Filters;
     blacklist: UserId[];
     notifications: { [key: number]: [Notification, boolean] };
@@ -371,9 +372,16 @@ export type EthMintRecipe = {
 
 export type EthConfig = {
     token_address: string;
+    stake_address: string;
     chain_id: number;
     fee_credits: number;
     min_amount: number;
+};
+
+export type EthStakeInfo = {
+    eth_address: string | null;
+    l1_locked: number;
+    last_sync_timestamp: number;
 };
 
 export type Config = {

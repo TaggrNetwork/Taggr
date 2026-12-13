@@ -1,12 +1,17 @@
 use super::{
     canisters,
     config::{CONFIG, ICP_CYCLES_PER_XDR},
+    display_tokens,
     token::{self, Token},
-    user::UserId,
-    Credits, State,
+    user::{User, UserId},
+    Credits, State, Time, SECOND,
 };
 use crate::{mutate, read};
 use candid::Principal;
+use evm_rpc_types::{
+    BlockTag, CallArgs, ConsensusStrategy, Hex, Hex20, MultiRpcResult, RpcConfig, RpcServices,
+    TransactionRequest,
+};
 use ic_cdk_management_canister::{
     EcdsaCurve, EcdsaKeyId, EcdsaPublicKeyArgs, EcdsaPublicKeyResult, SignWithEcdsaArgs,
     SignWithEcdsaResult,
@@ -53,6 +58,7 @@ pub struct EthMintRecipe {
 #[derive(Serialize)]
 pub struct EthConfig {
     pub token_address: String,
+    pub stake_address: String,
     pub chain_id: u64,
     pub fee_credits: Credits,
     pub min_amount: Token,
@@ -264,6 +270,7 @@ impl State {
 pub fn eth_config() -> EthConfig {
     EthConfig {
         token_address: CONFIG.eth_token_address.to_string(),
+        stake_address: CONFIG.eth_stake_address.to_string(),
         chain_id: CONFIG.eth_chain_id,
         fee_credits: read(|state| state.eth_bridge.signing_fee_credits),
         min_amount: token::base(),
@@ -482,10 +489,359 @@ fn eip55(address: &[u8]) -> String {
     format!("0x{}", checksummed)
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2: L1 stake
+// ---------------------------------------------------------------------------
+//
+// Users link an L1 address with a signed EIP-712 message. Once a day the
+// canister reads `stakeOf` for every linked address through the EVM RPC canister
+// (3 of 4 providers must agree, as for ckETH) and stores the active stake in
+// `User::l1_locked`. It is displayed on profiles but does not count as voting
+// power yet: the synced values are verified in production first. Each chunk is
+// read at the finalized block and the sync is applied all or nothing. If it fails,
+// stake whose withdrawal delay has passed since the last successful sync stops
+// counting (`expire_l1_stake`).
+
+/// Addresses per `stakeOf(address[])` call.
+const STAKE_SYNC_CHUNK: usize = 200;
+
+/// Response size estimate for one `stakeOf` chunk: two arrays of
+/// `STAKE_SYNC_CHUNK` words, hex-encoded in a JSON-RPC envelope.
+const STAKE_OF_RESPONSE_BYTES: u64 = 40_000;
+
+/// The EVM RPC canister: `7hfb6-caaaa-aaaar-qadga-cai`.
+const EVM_RPC_CANISTER_ID: Principal = Principal::from_slice(&[0, 0, 0, 0, 2, 48, 0, 204, 1, 1]);
+
+/// Cycles attached to every EVM RPC canister call; unused cycles are refunded.
+/// Covers four providers for a full `stakeOf` chunk (about 10B cycles).
+const EVM_RPC_CYCLES: u128 = 20_000_000_000;
+
+#[derive(Serialize)]
+pub struct EthStakeInfo {
+    pub eth_address: Option<String>,
+    pub l1_locked: Token,
+    pub last_sync_timestamp: u64,
+}
+
+pub fn eth_stake_info(state: &State, user: &User) -> EthStakeInfo {
+    EthStakeInfo {
+        eth_address: user.eth_address.clone(),
+        l1_locked: user.l1_locked,
+        last_sync_timestamp: state.eth_l1_sync_timestamp,
+    }
+}
+
+/// The EIP-712 digest a wallet signs to link its address to `principal`.
+pub fn link_digest(principal: Principal, eth_address: [u8; 20]) -> [u8; 32] {
+    let domain_typehash = keccak256(
+        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+    );
+    let link_typehash = keccak256(b"LinkEthAddress(string principal,address ethAddress)");
+    let token = token_address().expect("token address not configured");
+
+    let mut domain_preimage = [0u8; 5 * 32];
+    domain_preimage[0..32].copy_from_slice(&domain_typehash);
+    domain_preimage[32..64].copy_from_slice(&keccak256(DOMAIN_NAME.as_bytes()));
+    domain_preimage[64..96].copy_from_slice(&keccak256(DOMAIN_VERSION.as_bytes()));
+    domain_preimage[96..128].copy_from_slice(&uint256_word(CONFIG.eth_chain_id as u128));
+    domain_preimage[128..160].copy_from_slice(&address_word(token));
+    let domain_separator = keccak256(&domain_preimage);
+
+    let mut struct_preimage = [0u8; 3 * 32];
+    struct_preimage[0..32].copy_from_slice(&link_typehash);
+    struct_preimage[32..64].copy_from_slice(&keccak256(principal.to_text().as_bytes()));
+    struct_preimage[64..96].copy_from_slice(&address_word(eth_address));
+    let struct_hash = keccak256(&struct_preimage);
+
+    let mut preimage = [0u8; 2 + 32 + 32];
+    preimage[0] = 0x19;
+    preimage[1] = 0x01;
+    preimage[2..34].copy_from_slice(&domain_separator);
+    preimage[34..66].copy_from_slice(&struct_hash);
+    keccak256(&preimage)
+}
+
+/// Recovers the EIP-55 address that produced a 65-byte `r || s || v` wallet
+/// signature (`v` in `{27, 28}`).
+pub fn recover_address(digest: &[u8; 32], signature: &[u8]) -> Result<String, String> {
+    if signature.len() != 65 {
+        return Err("the signature must be 65 bytes".into());
+    }
+    let recovery_id =
+        RecoveryId::from_byte(signature[64].wrapping_sub(27)).ok_or("invalid signature `v`")?;
+    let signature = Signature::from_slice(&signature[..64])
+        .map_err(|err| format!("invalid signature: {:?}", err))?;
+    let key = VerifyingKey::recover_from_prehash(digest, &signature, recovery_id)
+        .map_err(|err| format!("cannot recover the signer: {:?}", err))?;
+    address_from_public_key(key.to_encoded_point(true).as_bytes())
+}
+
+impl State {
+    pub fn link_eth_address(
+        &mut self,
+        principal: Principal,
+        address: String,
+        signature: String,
+    ) -> Result<(), String> {
+        let parsed = parse_address(&address)?;
+        let address = eip55(&parsed);
+        let signature = hex::decode(signature.trim_start_matches("0x"))
+            .map_err(|_| "invalid hex signature".to_string())?;
+        let user = self
+            .principal_to_user(principal)
+            .ok_or("the caller is not a registered user")?;
+        let digest = link_digest(principal, parsed);
+        if recover_address(&digest, &signature)? != address {
+            return Err("the signature does not match the address".into());
+        }
+        let id = user.id;
+        if self
+            .users
+            .values()
+            .any(|user| user.id != id && user.eth_address.as_ref() == Some(&address))
+        {
+            return Err("the address is already linked to another user".into());
+        }
+        let user = self.users.get_mut(&id).expect("no user found");
+        user.eth_address = Some(address);
+        user.l1_locked = 0;
+        user.l1_withdrawal_delay = 0;
+        Ok(())
+    }
+}
+
+/// ABI `stakeOf(address[])` calldata.
+pub fn stake_of_calldata(addresses: &[[u8; 20]]) -> Vec<u8> {
+    let mut data = keccak256(b"stakeOf(address[])")[..4].to_vec();
+    data.extend_from_slice(&uint256_word(32));
+    data.extend_from_slice(&uint256_word(addresses.len() as u128));
+    for address in addresses {
+        data.extend_from_slice(&address_word(*address));
+    }
+    data
+}
+
+/// Decodes `(uint256[] activeAmounts, uint256[] withdrawalDelays)` for `n`
+/// addresses: two head offsets, then each array as its length and `n` words.
+pub fn decode_stake_of(data: &[u8], n: usize) -> Result<Vec<(u128, u64)>, String> {
+    if data.len() != 32 * (4 + 2 * n) {
+        return Err("unexpected `stakeOf` response length".into());
+    }
+    let word = |i: usize| u128::from_be_bytes(data[i * 32 + 16..i * 32 + 32].try_into().unwrap());
+    Ok((0..n)
+        .map(|i| (word(3 + i), word(4 + n + i) as u64))
+        .collect())
+}
+
+/// Runs `eth_call` on Ethereum mainnet through the EVM RPC canister and accepts
+/// only a result 3 of 4 providers agree on.
+async fn eth_call(call: CallArgs) -> Result<Vec<u8>, String> {
+    let config = RpcConfig {
+        response_size_estimate: Some(STAKE_OF_RESPONSE_BYTES),
+        response_consensus: Some(ConsensusStrategy::Threshold {
+            total: Some(4),
+            min: 3,
+        }),
+    };
+    let (result,): (MultiRpcResult<Hex>,) = canisters::call_canister_with_payment(
+        EVM_RPC_CANISTER_ID,
+        "eth_call",
+        (RpcServices::EthMainnet(None), Some(config), call),
+        EVM_RPC_CYCLES,
+    )
+    .await
+    .map_err(|err| format!("`eth_call` failed: {:?}", err))?;
+    match result {
+        MultiRpcResult::Consistent(Ok(data)) => Ok(data.into()),
+        MultiRpcResult::Consistent(Err(err)) => Err(format!("`eth_call` failed: {:?}", err)),
+        MultiRpcResult::Inconsistent(_) => Err("`eth_call`: providers disagree".into()),
+    }
+}
+
+/// Returns `(wei, withdrawal delay)` per address, each chunk read at the
+/// finalized block.
+async fn read_l1_stake(addresses: &[String]) -> Result<BTreeMap<String, (u128, u64)>, String> {
+    let stake = parse_address(CONFIG.eth_stake_address)?;
+    let mut stakes = BTreeMap::new();
+    for chunk in addresses.chunks(STAKE_SYNC_CHUNK) {
+        let parsed = chunk
+            .iter()
+            .map(|address| parse_address(address))
+            .collect::<Result<Vec<_>, _>>()?;
+        let data = eth_call(CallArgs {
+            transaction: TransactionRequest {
+                to: Some(Hex20::from(stake)),
+                input: Some(Hex::from(stake_of_calldata(&parsed))),
+                ..Default::default()
+            },
+            block: Some(BlockTag::Finalized),
+        })
+        .await?;
+        // `decode_stake_of` returns exactly one entry per address of this chunk, in order.
+        let values = decode_stake_of(&data, chunk.len())?;
+        stakes.extend(chunk.iter().cloned().zip(values));
+    }
+    Ok(stakes)
+}
+
+impl State {
+    pub async fn sync_l1_stake(now: Time) {
+        if cfg!(any(test, feature = "dev")) {
+            return;
+        }
+        let addresses = read(|state| {
+            state
+                .users
+                .values()
+                .filter_map(|user| user.eth_address.clone())
+                .collect::<Vec<_>>()
+        });
+        let result = read_l1_stake(&addresses).await;
+        mutate(|state| {
+            let stakes = match result {
+                Ok(result) => result,
+                Err(err) => {
+                    state.logger.warn(format!("L1 stake sync failed: {}", err));
+                    return state.expire_l1_stake(now);
+                }
+            };
+            state.eth_l1_sync_timestamp = now / SECOND;
+            // Users who linked a new address during the sync are not in `stakes`.
+            for user in state.users.values_mut() {
+                if let Some((amount, delay)) = user
+                    .eth_address
+                    .as_ref()
+                    .and_then(|address| stakes.get(address))
+                {
+                    user.l1_locked = (amount / WEI_PER_BASE_UNIT) as Token;
+                    user.l1_withdrawal_delay = *delay;
+                }
+            }
+        });
+    }
+
+    /// Stake seen at the last successful sync can leave L1 no earlier than
+    /// `withdrawalDelay` after that block; from then on it stops counting.
+    pub fn expire_l1_stake(&mut self, now: Time) {
+        let synced_at = self.eth_l1_sync_timestamp;
+        let mut expired = Vec::new();
+        for user in self.users.values_mut() {
+            // The block timestamp and the delay are in seconds, `now` in nanoseconds.
+            if user.l1_locked > 0 && now >= (synced_at + user.l1_withdrawal_delay) * SECOND {
+                expired.push(format!(
+                    "@{} ({})",
+                    user.name,
+                    display_tokens(user.l1_locked, CONFIG.token_decimals as u32)
+                ));
+                user.l1_locked = 0;
+            }
+        }
+        if !expired.is_empty() {
+            self.logger.warn(format!(
+                "L1 stake expired after failed syncs: {}",
+                expired.join(", ")
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use k256::ecdsa::SigningKey;
+
+    #[test]
+    fn encodes_and_decodes_stake_of() {
+        let addresses = [[1u8; 20], [2u8; 20]];
+        let data = stake_of_calldata(&addresses);
+        assert_eq!(data[..4], keccak256(b"stakeOf(address[])")[..4]);
+        assert_eq!(data.len(), 4 + 32 * (2 + addresses.len()));
+
+        // (uint256[] amounts, uint256[] delays) -> [(100, 7 days), (0, 90 days)]
+        let encoded = [64, 160, 2, 100, 0, 2, 604_800, 7_776_000]
+            .iter()
+            .flat_map(|value| uint256_word(*value))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decode_stake_of(&encoded, 2).unwrap(),
+            vec![(100, 604_800), (0, 7_776_000)]
+        );
+        assert!(decode_stake_of(&encoded, 1).is_err());
+        // 1 TAGGR = 1e18 wei = 100 IC base units.
+        assert_eq!(10_u128.pow(18) / WEI_PER_BASE_UNIT, 100);
+    }
+
+    #[test]
+    fn evm_rpc_canister_id() {
+        assert_eq!(
+            EVM_RPC_CANISTER_ID,
+            Principal::from_text("7hfb6-caaaa-aaaar-qadga-cai").unwrap()
+        );
+    }
+
+    #[test]
+    fn links_eth_addresses() {
+        use crate::env::tests::pr;
+        let key = |byte: u8| SigningKey::from_bytes(&[byte; 32].into()).unwrap();
+        let address_of = |key: &SigningKey| {
+            address_from_public_key(key.verifying_key().to_encoded_point(true).as_bytes()).unwrap()
+        };
+        let sign = |key: &SigningKey, digest: [u8; 32]| {
+            let (signature, recovery_id) = key.sign_prehash_recoverable(&digest).unwrap();
+            let mut bytes = signature.to_bytes().to_vec();
+            bytes.push(27 + recovery_id.to_byte());
+            hex::encode(bytes)
+        };
+        let mut state = State::default();
+        for i in 1..=2 {
+            let user = User::new(pr(i), i as u64, 0, format!("user{}", i));
+            state.principals.insert(pr(i), user.id);
+            state.users.insert(user.id, user);
+        }
+        let (first, second) = (key(7), key(8));
+        let (a, b) = (address_of(&first), address_of(&second));
+        let digest =
+            |principal, address: &str| link_digest(principal, parse_address(address).unwrap());
+
+        // A signature from another key is refused.
+        let sig = sign(&second, digest(pr(1), &a));
+        assert!(state.link_eth_address(pr(1), a.clone(), sig).is_err());
+
+        let sig = sign(&first, digest(pr(1), &a));
+        assert_eq!(state.link_eth_address(pr(1), a.clone(), sig), Ok(()));
+        assert_eq!(
+            state.principal_to_user(pr(1)).unwrap().eth_address,
+            Some(a.clone())
+        );
+
+        // The address is taken by user 1.
+        let sig = sign(&first, digest(pr(2), &a));
+        assert!(state.link_eth_address(pr(2), a.clone(), sig).is_err());
+
+        // Relinking replaces the address and frees the previous one.
+        let sig = sign(&second, digest(pr(1), &b));
+        assert_eq!(state.link_eth_address(pr(1), b.clone(), sig), Ok(()));
+        let sig = sign(&first, digest(pr(2), &a));
+        assert_eq!(state.link_eth_address(pr(2), a, sig), Ok(()));
+    }
+
+    #[test]
+    fn expires_stale_l1_stake() {
+        use crate::env::tests::pr;
+        let mut state = State::default();
+        let mut user = User::new(pr(1), 1, 0, "alice".to_string());
+        user.l1_locked = 500;
+        user.l1_withdrawal_delay = 7 * 86_400;
+        let id = user.id;
+        state.users.insert(id, user);
+        state.eth_l1_sync_timestamp = 1_700_000_000;
+        // Sync timestamp and delay in seconds, the canister's clock in nanoseconds.
+        let expiry = (1_700_000_000 + 7 * 86_400) * SECOND;
+        state.expire_l1_stake(expiry - 1);
+        assert_eq!(state.users[&id].l1_locked, 500);
+        state.expire_l1_stake(expiry);
+        assert_eq!(state.users[&id].l1_locked, 0);
+    }
 
     #[test]
     fn derives_known_address() {

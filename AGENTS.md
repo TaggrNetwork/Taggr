@@ -34,3 +34,11 @@ Whitepaper uses `$placeholders` (e.g. `$post_cost`, `$token_symbol`) — concret
 -   `make start` (icp network), `make local_deploy` (taggr), `make local_reinstall` for clean state.
 -   `make test` = full suite (clippy `-D all`, cargo test single-threaded, e2e). `make tests` runs everything in a container (podman preferred).
 -   Wasm builds via `./build.sh <pkg>` with `FEATURES=dev|staging` (not plain cargo).
+
+## Changes
+
+Keep the diff tight and minimal. Refactor only when it is objectively unavoidable or adds a lot of value. No defensive code for impossible cases.
+
+## Emergency release code
+
+The emergency release is the last-resort upgrade path. Change it only when a change is unavoidable (the requested feature cannot work otherwise), keep that change minimal, and name it explicitly to the user before making it. This covers `set_emergency_release` and `confirm_emergency_release` (`updates.rs`), `State::emergency_binary`, `State::emergency_votes`, `execute_pending_emergency_upgrade` and `recovery_state` (`env/mod.rs`), and the emergency-vote locks on transfers.
