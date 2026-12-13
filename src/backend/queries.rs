@@ -499,6 +499,17 @@ fn eth_config() {
     reply(env::ethereum::eth_config());
 }
 
+#[export_name = "canister_query eth_stake_info"]
+fn eth_stake_info() {
+    read(|state| {
+        let principal = caller(state);
+        let info = state
+            .principal_to_user(principal)
+            .map(|user| env::ethereum::eth_stake_info(state, user));
+        reply(info);
+    });
+}
+
 #[export_name = "canister_query eth_recipes"]
 fn eth_recipes() {
     read(|state| {

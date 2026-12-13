@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 base64 = "0.21.5"
 candid = "0.10.27"
+evm_rpc_types = "3"
 hex = "0.4.3"
 ic-cdk = "0.20.1"
 ic-cdk-macros = "0.20.1"

@@ -57,7 +57,7 @@ export const Dashboard = ({}) => {
     return (
         <>
             <HeadBar title="Dashboard" shareLink="dashboard" />
-            <div className="text_centered vertically_spaced">
+            <div className="spaced vertically_spaced">
                 <div className="dynamic_table">
                     <div className="db_cell">
                         <label>
@@ -159,7 +159,7 @@ export const Dashboard = ({}) => {
             </div>
             <div className="spaced">
                 <hr />
-                <div className="text_centered">
+                <div>
                     <h2>
                         <Canister classNameArg="right_half_spaced" />
                         <a

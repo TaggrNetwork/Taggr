@@ -91,6 +91,16 @@ pub struct User {
     pub realms: Vec<RealmId>,
     pub balance: Token,
     pub cold_balance: Token,
+    // L1 address linked with a signed message (EIP-55).
+    #[serde(default)]
+    pub eth_address: Option<String>,
+    // Active L1 stake of `eth_address`, as of the last sync. Displayed only;
+    // it does not count as voting power yet.
+    #[serde(default)]
+    pub l1_locked: Token,
+    // Withdrawal delay (seconds) of that stake.
+    #[serde(default)]
+    pub l1_withdrawal_delay: u64,
     pub active_weeks: u32,
     pub principal: Principal,
     #[serde(default)]
@@ -204,6 +214,9 @@ impl User {
             rewards: 0,
             cold_wallet: None,
             cold_balance: 0,
+            eth_address: None,
+            l1_locked: 0,
+            l1_withdrawal_delay: 0,
             governance: true,
             show_posts_in_realms: true,
             mode: Mode::default(),

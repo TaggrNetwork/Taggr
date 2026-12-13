@@ -250,6 +250,10 @@ pub struct State {
 
     #[serde(default)]
     pub eth_bridge: ethereum::EthBridge,
+
+    // Canister time (seconds) of the last successful L1 stake sync.
+    #[serde(default)]
+    pub eth_l1_sync_timestamp: u64,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -1417,6 +1421,8 @@ impl State {
                     .error(format!("couldn't archive cold data: {:?}", err));
             }
         });
+
+        State::sync_l1_stake(now).await;
     }
 
     fn archive_cold_data(&mut self) -> Result<(), String> {
@@ -1516,6 +1522,12 @@ impl State {
                 }
                 if !log_line.is_empty() {
                     state.logger.debug(log_line);
+                }
+                if state.timers.last_weekly + WEEK + DAY < now {
+                    state.logger.warn(format!(
+                        "Weekly chores were skipped (pending: `{}`)",
+                        state.timers.weekly_pending
+                    ));
                 }
                 log(state, "Daily", 1000);
             });
