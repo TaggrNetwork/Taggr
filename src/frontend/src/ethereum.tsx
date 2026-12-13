@@ -26,6 +26,7 @@ const WEI_PER_BASE = BigInt("10000000000000000");
 const MINT_SELECTOR = "0xf0d0a6df";
 const USED_SELECTOR = "0x04eb9d7a";
 const APPROVE_SELECTOR = "0x095ea7b3"; // approve(address,uint256)
+const ALLOWANCE_SELECTOR = "0xdd62ed3e"; // allowance(address,address)
 const STAKE_SELECTOR = "0x7b0472f0"; // stake(uint256,uint256)
 const START_UNLOCK_SELECTOR = "0x7baf5b84"; // startUnlock()
 const WITHDRAW_SELECTOR = "0x3ccfd60b"; // withdraw()
@@ -351,9 +352,9 @@ export const Ethereum = () => {
     };
 
     /** Sends an L1 transaction, waits for its receipt and rereads the stake. */
-    const sendTx = async (to: string, data: string) => {
+    const sendTx = async (to: string, data: string): Promise<boolean> => {
         const wallet = provider();
-        if (!wallet || !account) return;
+        if (!wallet || !account) return false;
         try {
             const hash = (await wallet.request({
                 method: "eth_sendTransaction",
@@ -370,26 +371,18 @@ export const Ethereum = () => {
                     showPopUp("error", "The L1 transaction reverted");
                 }
                 setL1Refresh((previous) => previous + 1);
-                return;
+                return receipt.status === "0x1";
             }
             showPopUp("error", "The L1 transaction is still pending");
         } catch (error) {
             showPopUp("error", (error as Error).message);
         }
+        return false;
     };
 
     const stakeWei = (): bigint | null => {
         const parsed = parseAmount(stakeAmount);
         return parsed ? BigInt(parsed) * WEI_PER_BASE : null;
-    };
-
-    const approve = async () => {
-        const wei = stakeWei();
-        if (!config || !wei) return showPopUp("error", "Invalid amount");
-        await sendTx(
-            config.token_address,
-            APPROVE_SELECTOR + addressWord(config.stake_address) + word(wei),
-        );
     };
 
     const stake = async () => {
@@ -398,6 +391,31 @@ export const Ethereum = () => {
         const days = Number(delayDays);
         if (!Number.isInteger(days)) {
             return showPopUp("error", "Invalid withdrawal delay");
+        }
+        // The stake contract pulls the tokens, so approve it first if needed.
+        const allowance = (await provider()?.request({
+            method: "eth_call",
+            params: [
+                {
+                    to: config.token_address,
+                    data:
+                        ALLOWANCE_SELECTOR +
+                        addressWord(account!) +
+                        addressWord(config.stake_address),
+                },
+                "latest",
+            ],
+        })) as string;
+        if (
+            BigInt(allowance) < wei &&
+            !(await sendTx(
+                config.token_address,
+                APPROVE_SELECTOR +
+                    addressWord(config.stake_address) +
+                    word(wei),
+            ))
+        ) {
+            return;
         }
         await sendTx(
             config.stake_address,
@@ -769,11 +787,6 @@ export const Ethereum = () => {
                             />
                         </div>
                         <div className="row_container vcentered bottom_spaced">
-                            <ButtonWithLoading
-                                label="Approve"
-                                onClick={approve}
-                                classNameArg="max_width_col right_half_spaced"
-                            />
                             <ButtonWithLoading
                                 label="Stake"
                                 onClick={stake}
