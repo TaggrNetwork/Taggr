@@ -595,17 +595,13 @@ impl State {
             return Err("the signature does not match the address".into());
         }
         let id = user.id;
-        if self
-            .users
-            .values()
-            .any(|user| user.id != id && user.eth_address.as_ref() == Some(&address))
-        {
-            return Err("the address is already linked to another user".into());
+        for user in self.users.values_mut() {
+            if user.id == id || user.eth_address.as_ref() == Some(&address) {
+                user.eth_address = (user.id == id).then(|| address.clone());
+                user.l1_locked = 0;
+                user.l1_withdrawal_delay = 0;
+            }
         }
-        let user = self.users.get_mut(&id).expect("no user found");
-        user.eth_address = Some(address);
-        user.l1_locked = 0;
-        user.l1_withdrawal_delay = 0;
         Ok(())
     }
 }
@@ -814,15 +810,34 @@ mod tests {
             Some(a.clone())
         );
 
-        // The address is taken by user 1.
+        // A new signature from the address moves it from user 1 to user 2.
         let sig = sign(&first, digest(pr(2), &a));
-        assert!(state.link_eth_address(pr(2), a.clone(), sig).is_err());
+        assert_eq!(state.link_eth_address(pr(2), a.clone(), sig), Ok(()));
+        assert_eq!(state.principal_to_user(pr(1)).unwrap().eth_address, None);
 
-        // Relinking replaces the address and frees the previous one.
-        let sig = sign(&second, digest(pr(1), &b));
-        assert_eq!(state.link_eth_address(pr(1), b.clone(), sig), Ok(()));
-        let sig = sign(&first, digest(pr(2), &a));
-        assert_eq!(state.link_eth_address(pr(2), a, sig), Ok(()));
+        // Relinking replaces the address.
+        let sig = sign(&second, digest(pr(2), &b));
+        assert_eq!(state.link_eth_address(pr(2), b.clone(), sig), Ok(()));
+        assert_eq!(state.principal_to_user(pr(2)).unwrap().eth_address, Some(b));
+    }
+
+    #[test]
+    fn link_matches_wallet_signature() {
+        // Signed with `cast wallet sign --data` (key: 32 bytes of 0x07) over the
+        // frontend's typed data for principal `aaaaa-aa` on chain 1.
+        let principal = Principal::from_text("aaaaa-aa").unwrap();
+        let mut state = State::default();
+        let user = User::new(principal, 1, 0, "alice".to_string());
+        state.principals.insert(principal, user.id);
+        state.users.insert(user.id, user);
+        assert_eq!(
+            state.link_eth_address(
+                principal,
+                "0x4a62316623ad457F02cDC5D997deD67a383EC569".into(),
+                "0x1e831a944f2bcccc8c0d1bc591fcd61a8c7821e24a5a9e019438a86c1f0b1bcc74a4e714d52ac13ef15d688e6b9f5fcfb8eae7b04a7715772f502e5b53bae67f1c".into(),
+            ),
+            Ok(())
+        );
     }
 
     #[test]
