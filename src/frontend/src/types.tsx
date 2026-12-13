@@ -290,6 +290,7 @@ export type User = {
     cold_balance: number;
     cold_wallet: string;
     l1_locked: number;
+    l1_withdrawal_delay: number;
     filters: Filters;
     blacklist: UserId[];
     notifications: { [key: number]: [Notification, boolean] };

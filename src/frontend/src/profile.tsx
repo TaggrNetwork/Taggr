@@ -406,7 +406,8 @@ export const UserInfo = ({ profile }: { profile: User }) => {
                     <div className="db_cell">
                         L1 stake
                         <code className="xx_large_text">
-                            {tokenBalance(profile.l1_locked)}
+                            {tokenBalance(profile.l1_locked)} (
+                            {Math.round(profile.l1_withdrawal_delay / 86400)}d)
                         </code>
                     </div>
                 )}
