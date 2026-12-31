@@ -368,6 +368,9 @@ impl State {
         eth_address: String,
     ) -> Result<EthMintRecipe, String> {
         let to = parse_address(&eth_address)?;
+        if to == [0u8; 20] {
+            return Err("the recipient cannot be the zero address".to_string());
+        }
         let token = token_address()?;
         let cycles = sign_cost()?;
         let fee = sign_fee_credits(cycles);
@@ -886,6 +889,21 @@ mod tests {
         assert!(parse_address("").is_err());
         assert!(parse_address("0x1234").is_err());
         assert!(parse_address("0xZZBDB2315678afecb367f032d93F642f64180aa3").is_err());
+    }
+
+    #[actix_rt::test]
+    async fn bridge_rejects_zero_address() {
+        use crate::env::tests::pr;
+        let result = State::bridge_out(
+            pr(1),
+            token::base(),
+            "0x0000000000000000000000000000000000000000".into(),
+        )
+        .await;
+        assert_eq!(
+            result.err(),
+            Some("the recipient cannot be the zero address".to_string())
+        );
     }
 
     #[test]
