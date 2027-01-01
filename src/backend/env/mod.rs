@@ -1108,6 +1108,14 @@ impl State {
                 continue;
             }
 
+            // Rewards of non-organic (system) users are not minted, they go back
+            // to the treasury as revenue.
+            if !user.organic() {
+                self.burned_cycles += rewards;
+                user.take_positive_rewards();
+                continue;
+            }
+
             let e8s_earned = (rewards as f64 / CONFIG.credits_per_xdr as f64
                 * self.e8s_for_one_xdr as f64) as u64;
             let tokens_earned = e8s_earned / market_price;
@@ -3460,6 +3468,38 @@ pub(crate) mod tests {
             assert_eq!(*state.balances.get(&account(pr(2))).unwrap(), 95);
             // uesr 4 earned 1.91 TAGGR
             assert_eq!(*state.balances.get(&account(pr(4))).unwrap(), 191);
+        })
+    }
+
+    #[test]
+    fn test_minting_skips_rewards_of_non_organic_users() {
+        mutate(|state| {
+            state.init();
+            let user_id = create_user(state, pr(1));
+            let user = state.users.get_mut(&user_id).unwrap();
+            user.mode = Mode::Mining;
+            user.rewards = 1000;
+
+            // The system user is created in `State::init` in the mining mode.
+            let system_user = state.users.get_mut(&MAX_USER_ID).unwrap();
+            assert_eq!(system_user.mode, Mode::Mining);
+            system_user.rewards = 61;
+
+            state.e8s_for_one_xdr = 95401294;
+            let burned_cycles = state.burned_cycles;
+
+            state.minting_mode = true;
+            state.mint(128990);
+            state.minting_mode = false;
+
+            // The rewards of the system user were burned instead of minted to it
+            // (the rewards of the organic miner are burned as well).
+            assert_eq!(state.users.get(&MAX_USER_ID).unwrap().rewards(), 0);
+            assert_eq!(state.burned_cycles, burned_cycles + 1000 + 61);
+            assert!(!state.balances.contains_key(&account(id())));
+
+            // Organic users are still minted.
+            assert_eq!(*state.balances.get(&account(pr(1))).unwrap(), 739);
         })
     }
 
